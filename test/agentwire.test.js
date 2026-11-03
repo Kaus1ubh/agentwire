@@ -158,6 +158,30 @@ test("a running Claude session gets the message through its own inbox, as a peer
   assert.match(frame.message.content, /to reply: npx agentwire-cli send codex abc/);
 });
 
+test("a Claude session that skips permission prompts is reported as holding the message", async () => {
+  const pipe = process.platform === "win32" ? `\\\\.\\pipe\\agentwire-held-${process.pid}` : path.join(home, "held.sock");
+  const server = net.createServer((s) => s.resume());
+  await new Promise((resolve) => server.listen(pipe, resolve));
+  const sessions = path.join(home, ".claude", "sessions");
+  const transcript = path.join(home, ".claude", "projects", "held-proj", "c-held.jsonl");
+  write(path.join(sessions, `${process.pid}.json`),
+    JSON.stringify({ pid: process.pid, sessionId: "c-held", messagingSocketPath: pipe, status: "busy" }));
+  write(path.join(sessions, `${process.pid}.${"a".repeat(64)}.key`), JSON.stringify({ peerToken: "b".repeat(32) }));
+  write(transcript, JSON.stringify({ type: "user", permissionMode: "default" }) + "\n" +
+    JSON.stringify({ type: "user", permissionMode: "bypassPermissions" }) + "\n" +
+    // long tool output after the last prompt pushes its mode more than a read chunk back
+    JSON.stringify({ type: "user", toolUseResult: "x".repeat(1536 * 1024) }) + "\n");
+
+  const r = await relayAsync(["send", "claude", "c-held", "hi"]);
+  server.close();
+  fs.rmSync(sessions, { recursive: true, force: true });
+  fs.rmSync(path.dirname(transcript), { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^held: claude c-held/);
+  assert.match(r.stderr, /crossSessionInbound/);
+  assert.doesNotMatch(r.stdout, /delivered/);
+});
+
 test("unreachable sessions fall back to the inbox, delivered once as context", () => {
   const r = relay(["send", "claude", "c-busy", "token N1", "--from", "codex:abc"]);
   assert.equal(r.status, 0);

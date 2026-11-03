@@ -569,6 +569,32 @@ function claudeLive(id) {
   return { ...reg, peerToken: key ? readJson(path.join(P.claudeSessions, key), {}).peerToken : undefined };
 }
 
+// What the receiving session does with a peer message. Its crossSessionInbound setting decides
+// ("accept", "hold" or "refuse"); unset, a session that skips permission prompts holds every peer
+// message until its user approves it in that chat. The transcript records the current mode.
+function claudeInbound(id, cwd) {
+  let setting;
+  for (const file of [path.join(HOME, ".claude", "settings.json"),
+    ...(cwd ? [path.join(cwd, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.local.json")] : [])]) {
+    const value = readJson(file, {})?.crossSessionInbound;
+    if (typeof value === "string") setting = value;
+  }
+  if (setting === "accept" || setting === "hold" || setting === "refuse") return setting;
+  const file = claudeFile(id);
+  if (!file) return "accept";
+  // only the user's own prompts carry the mode, and long tool output can push the last one megabytes
+  // back, so read backwards a chunk at a time (with overlap, so a match never splits) until one turns up
+  const CHUNK = 1024 * 1024, OVERLAP = 64;
+  const size = fs.statSync(file).size;
+  for (let end = size; end > 0; end -= CHUNK) {
+    const start = Math.max(0, end - CHUNK);
+    const modes = readSlice(file, start, Math.min(size, end + OVERLAP) - start)
+      .match(/"permissionMode":"\w+"/g);
+    if (modes) return modes.at(-1) === '"permissionMode":"bypassPermissions"' ? "hold" : "accept";
+  }
+  return "accept";
+}
+
 // Delivered into the running session itself. Claude Code shows it as a message from another session
 // and applies that session's own inbound rules, so a session that skips permission prompts holds it for
 // the user. An idle session starts a turn with it; a busy one reads it between tool calls. Only the peer
@@ -584,7 +610,16 @@ function sendClaudeInbox(live, id, message, from) {
     sock.on("error", (e) => fail(`could not reach that Claude session's inbox: ${e.message}`));
     sock.on("close", (hadError) => {
       if (hadError) return;
-      logDelivery({ agent: "claude", id, event: "inbox", mode: "now", from: from || null, bytes: message.length });
+      const inbound = claudeInbound(id, live.cwd);
+      const mode = inbound === "accept" ? "now" : inbound === "hold" ? "held" : "refused";
+      logDelivery({ agent: "claude", id, event: "inbox", mode, from: from || null, bytes: message.length });
+      if (inbound === "hold") {
+        console.log(`held: claude ${id} holds messages from other sessions until its user approves them in that chat`);
+        note('it skips permission prompts or sets crossSessionInbound to "hold"; ' +
+          'setting crossSessionInbound to "accept" in its settings delivers them directly');
+        return resolve(0);
+      }
+      if (inbound === "refuse") fail(`claude ${id} refuses messages from other sessions (crossSessionInbound is "refuse")`);
       console.log(live.status === "idle"
         ? `delivered: claude ${id} was idle and starts a turn with it`
         : `delivered: claude ${id} reads it between tool calls`);
