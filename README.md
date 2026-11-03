@@ -55,7 +55,7 @@ project's settings instead, and `npx agentwire-cli uninstall` removes only what 
 
 | Agent | Chat in the desktop app or editor | CLI session |
 |---|---|---|
-| Claude Code | delivered through the session's own inbox: idle runs a turn, busy reads it between tool calls | the same while it runs; otherwise resumed with `claude -p --resume` |
+| Claude Code | delivered through the session's own inbox: idle runs a turn, busy reads it between tool calls. A session that skips permission prompts holds it until the user approves it, and `send` prints `held` | the same while it runs; otherwise resumed with `claude -p --resume` |
 | Codex | idle or busy: delivered by `codex queue` | `codex exec resume`, as long as no terminal has it open |
 | Antigravity | delivered at its next step, or with the user's next prompt when idle | idle: runs a turn; busy: at its next step |
 | Cursor | delivered at its next step, or with the user's next prompt when idle | idle: runs a turn; busy: not reached, because the Cursor CLI runs no hooks headless |
