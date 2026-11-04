@@ -179,6 +179,8 @@ test("a Claude session that skips permission prompts is reported as holding the 
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^held: claude c-held/);
   assert.match(r.stderr, /crossSessionInbound/);
+  assert.match(r.stderr, /Save the message to a file/);
+  assert.match(r.stderr, /agentwire start claude/);
   assert.doesNotMatch(r.stdout, /delivered/);
 });
 

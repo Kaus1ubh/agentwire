@@ -617,6 +617,10 @@ function sendClaudeInbox(live, id, message, from) {
         console.log(`held: claude ${id} holds messages from other sessions until its user approves them in that chat`);
         note('it skips permission prompts or sets crossSessionInbound to "hold"; ' +
           'setting crossSessionInbound to "accept" in its settings delivers them directly');
+        // Resending is held the same way, so name the routes that do work.
+        note("resending won't help. Save the message to a file and give the user its path, " +
+          `or start a new session: agentwire start claude "<message>" --cwd ${JSON.stringify(live.cwd || ".")} ` +
+          "(headless: it won't appear in the desktop app and can't ask for approvals)");
         return resolve(0);
       }
       if (inbound === "refuse") fail(`claude ${id} refuses messages from other sessions (crossSessionInbound is "refuse")`);
