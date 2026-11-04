@@ -615,8 +615,9 @@ function sendClaudeInbox(live, id, message, from) {
       logDelivery({ agent: "claude", id, event: "inbox", mode, from: from || null, bytes: message.length });
       if (inbound === "hold") {
         console.log(`held: claude ${id} holds messages from other sessions until its user approves them in that chat`);
-        note('it skips permission prompts or sets crossSessionInbound to "hold"; ' +
-          'setting crossSessionInbound to "accept" in its settings delivers them directly');
+        note('it skips permission prompts or sets crossSessionInbound to "hold". To deliver them directly, ' +
+          'add "crossSessionInbound": "accept" inside the outer braces of ~/.claude/settings.json, ' +
+          "or the project's .claude/settings.local.json for one project, then restart that session");
         // Resending is held the same way, so name the routes that do work.
         note("resending won't help. Save the message to a file and give the user its path, " +
           `or start a new session: agentwire start claude "<message>" --cwd ${JSON.stringify(live.cwd || ".")} ` +

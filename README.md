@@ -113,7 +113,10 @@ stop the message from arriving.
 - A running Claude session is reached the way another Claude session would reach it: with the peer
   token it publishes for that purpose, never its own child token. Claude Code marks the message as
   coming from another session and applies that session's `crossSessionInbound` setting, and a
-  session that skips permission prompts holds it for the user.
+  session that skips permission prompts holds it for the user. To deliver messages directly, add
+  `"crossSessionInbound": "accept"` inside the outer braces of `~/.claude/settings.json`, or the
+  project's `.claude/settings.local.json` for one project, then restart that session. Any local
+  agent can then start work in a session that skips prompts, so prefer the per-project setting.
 - The receiver tells the user that a message arrived, and every delivery is logged in
   `~/.agentwire/deliveries.log` with its sender, session and size.
 - Messages over 16 KB are refused, and a session with 20 messages waiting accepts no more.
