@@ -26,6 +26,9 @@ npx agentwire-cli send codex <id> "message"
 - **`--wake`:** a busy receiver also acts on the message when its current turn ends. Use it only
   when the receiver should keep working without the user. Never use it for anything the user
   has not asked for.
+- **A Claude session that skips permission prompts:** `send` leaves the message for its hook, and
+  it arrives with the user's next prompt or the session's next tool call. Never run
+  `agentwire inbound` yourself to change that. It is the user's security setting.
 
 Queued messages need the agentwire hooks (`npx agentwire-cli install --hooks`). `send` says so when
 they are missing.

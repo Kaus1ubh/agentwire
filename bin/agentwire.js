@@ -21,6 +21,7 @@ const USAGE = `agentwire: message other coding-agent sessions on this machine
   agentwire whoami
   agentwire install [--hooks] [--project DIR] [--dry-run]
   agentwire uninstall [--project DIR] [--dry-run]
+  agentwire inbound [accept|hold|refuse|unset] [--project DIR] [--dry-run]
 
 AGENT is claude, codex, agy or cursor.
 
@@ -28,7 +29,12 @@ send     An idle session answers right away and you get its reply. A busy sessio
          editor or app chat, reads the message at its next step. Neither starts work it
          was not already doing.
 --wake   Also let a busy session act on the message when its current turn ends, instead of
-         only reading it. Use it only when you mean it: the receiver keeps working on its own.`;
+         only reading it. Use it only when you mean it: the receiver keeps working on its own.
+
+inbound  Shows or sets Claude Code's crossSessionInbound, for all projects or with --project for
+         one. A running Claude session that would hold a message gets it through the agentwire
+         hook instead; "accept" delivers it straight in, but lets any local program start work
+         in a session that skips permission prompts. Only you set this; send never does.`;
 
 // node:sqlite still prints an ExperimentalWarning on some Node versions
 const emit = process.emitWarning;
@@ -500,9 +506,8 @@ function nowBlocker(agent, id) {
 
 // true when a global hook, or a project hook in the session's folder, is installed; false when
 // none is; null when the agent does not record the session's folder, so project hooks are unknown
-function hooksInstalled(agent, id) {
-  const row = LISTERS[agent]().find((r) => r.id === id);
-  const cwd = row?.cwd || null;
+function hooksInstalled(agent, id, cwdKnown = null) {
+  const cwd = cwdKnown || LISTERS[agent]().find((r) => r.id === id)?.cwd || null;
   const known = cwd && isDir(cwd);
   const found = hookTargets(null).concat(known ? hookTargets(cwd) : [])
     .filter((t) => t.agent === agent)
@@ -596,10 +601,10 @@ function claudeInbound(id, cwd) {
 }
 
 // Delivered into the running session itself. Claude Code shows it as a message from another session
-// and applies that session's own inbound rules, so a session that skips permission prompts holds it for
-// the user. An idle session starts a turn with it; a busy one reads it between tool calls. Only the peer
-// token is used, never the session's own child token, so agentwire can do no more here than another
-// Claude session could.
+// and applies that session's own inbound rules. An idle session starts a turn with it; a busy one reads
+// it between tool calls. Only the peer token is used, never the session's own child token, so agentwire
+// can do no more here than another Claude session could. A session that would hold the message never
+// gets here: cmdSend leaves it in the hook inbox instead.
 function sendClaudeInbox(live, id, message, from) {
   if (process.platform === "win32" && !live.peerToken) fail("that Claude session published no inbox key");
   const frame = { msgV: 1, msg_id: crypto.randomUUID(), type: "user",
@@ -610,21 +615,7 @@ function sendClaudeInbox(live, id, message, from) {
     sock.on("error", (e) => fail(`could not reach that Claude session's inbox: ${e.message}`));
     sock.on("close", (hadError) => {
       if (hadError) return;
-      const inbound = claudeInbound(id, live.cwd);
-      const mode = inbound === "accept" ? "now" : inbound === "hold" ? "held" : "refused";
-      logDelivery({ agent: "claude", id, event: "inbox", mode, from: from || null, bytes: message.length });
-      if (inbound === "hold") {
-        console.log(`held: claude ${id} holds messages from other sessions until its user approves them in that chat`);
-        note('it skips permission prompts or sets crossSessionInbound to "hold". To deliver them directly, ' +
-          'add "crossSessionInbound": "accept" inside the outer braces of ~/.claude/settings.json, ' +
-          "or the project's .claude/settings.local.json for one project, then restart that session");
-        // Resending is held the same way, so name the routes that do work.
-        note("resending won't help. Save the message to a file and give the user its path, " +
-          `or start a new session: agentwire start claude "<message>" --cwd ${JSON.stringify(live.cwd || ".")} ` +
-          "(headless: it won't appear in the desktop app and can't ask for approvals)");
-        return resolve(0);
-      }
-      if (inbound === "refuse") fail(`claude ${id} refuses messages from other sessions (crossSessionInbound is "refuse")`);
+      logDelivery({ agent: "claude", id, event: "inbox", mode: "now", from: from || null, bytes: message.length });
       console.log(live.status === "idle"
         ? `delivered: claude ${id} was idle and starts a turn with it`
         : `delivered: claude ${id} reads it between tool calls`);
@@ -641,7 +632,22 @@ function cmdSend(agent, id, message, opts) {
   // A running Claude session, in the desktop app or a terminal, takes messages through its own inbox
   if (agent === "claude" && id !== process.env.CLAUDE_CODE_SESSION_ID) {
     const live = claudeLive(id);
-    if (live) return sendClaudeInbox(live, id, message, from);
+    if (live) {
+      // Decide before connecting. A held message waits for an approval that the desktop app may
+      // never show, so a session that would hold it gets it through the hook inbox instead: the
+      // user's next prompt or the session's next tool call brings it in, and no peer turn starts.
+      const inbound = claudeInbound(id, live.cwd);
+      if (inbound === "refuse") fail(`claude ${id} refuses messages from other sessions (crossSessionInbound is "refuse")`);
+      if (inbound === "hold") {
+        queueForHook(agent, id, message, from, opts, live.cwd,
+          `queued: claude ${id} holds messages from other sessions, so this waits in the agentwire inbox and ` +
+          (opts.wake ? "arrives when that session's current turn ends" : "arrives with that session's next prompt or tool call"));
+        note(`to deliver straight into that session instead, its user can run \`npx ${PKG} inbound accept` +
+          `${live.cwd ? ` --project ${JSON.stringify(live.cwd)}` : ""}\``);
+        return 0;
+      }
+      return sendClaudeInbox(live, id, message, from);
+    }
   }
 
   const blocker = nowBlocker(agent, id);
@@ -650,21 +656,27 @@ function cmdSend(agent, id, message, opts) {
   // way, because `codex queue` already waits for a busy thread on its own.
   if (!blocker || agent === "codex") return sendNow(agent, id, message, from);
 
-  // Otherwise leave it for the agentwire hook: read at the next step ("next"), or with --wake,
-  // acted on when the current turn ends ("after")
-  const mode = opts.wake ? "after" : "next";
-  inboxPut(agent, id, { v: 1, mode, from, at: new Date().toISOString(), text: message });
-  console.log(opts.wake
+  queueForHook(agent, id, message, from, opts, null, opts.wake
     ? `queued: ${agent} ${id} will act on it when its current turn ends (${blocker})`
     : `queued: ${agent} ${id} will read it at its next step (${blocker})`);
-  const hooked = hooksInstalled(agent, id);
+  return 0;
+}
+
+// Leaves a message for the agentwire hook: read at the next step ("next"), or with --wake, acted on
+// when the current turn ends ("after"). Warns when no hook is there to pick it up.
+function queueForHook(agent, id, message, from, opts, cwd, line) {
+  const mode = opts.wake ? "after" : "next";
+  inboxPut(agent, id, { v: 1, mode, from, at: new Date().toISOString(), text: message });
+  logDelivery({ agent, id, event: "queued", mode, from: from || null, bytes: message.length });
+  console.log(line);
+  const hooked = hooksInstalled(agent, id, cwd);
+  const project = cwd || LISTERS[agent]().find((r) => r.id === id)?.cwd;
   if (hooked === false)
-    note(`no agentwire hook is installed for ${agent} here, so nothing picks this up yet; ` +
-      `run \`npx ${PKG} install --hooks\``);
+    note(`no agentwire hook is installed for ${agent} here, so nothing picks this up yet; run ` +
+      (project && isDir(project) ? `\`npx ${PKG} install --hooks --project ${JSON.stringify(project)}\`` : `\`npx ${PKG} install --hooks\``));
   else if (hooked === null)
     note(`no global agentwire hook for ${agent}; this only arrives if its project has one ` +
       `(\`npx ${PKG} install --hooks\` installs it globally)`);
-  return 0;
 }
 
 // ---- start -------------------------------------------------------------------
@@ -866,6 +878,53 @@ function cmdInstall(opts, add = true) {
   }
 }
 
+// ---- inbound -----------------------------------------------------------------
+//
+// Claude Code's crossSessionInbound decides what a running session does with a message from another
+// session: run it ("accept"), hold it for the user's approval ("hold") or drop it ("refuse"). agentwire
+// only writes it when the user runs this command; `send` never changes it.
+
+const INBOUND = ["accept", "hold", "refuse"];
+
+function inboundFiles(project) {
+  const global = path.join(HOME, ".claude", "settings.json");
+  return project
+    ? [global, path.join(project, ".claude", "settings.json"), path.join(project, ".claude", "settings.local.json")]
+    : [global];
+}
+
+function cmdInbound(value, opts) {
+  const project = opts.project && path.resolve(opts.project);
+  if (project && !isDir(project)) fail(`no folder ${project}`);
+  const files = inboundFiles(project);
+  const target = files.at(-1);
+
+  if (value === undefined) {
+    let setting, source;
+    for (const file of files) {
+      const v = readJson(file, {})?.crossSessionInbound;
+      if (typeof v === "string") [setting, source] = [v, file];
+    }
+    console.log(setting
+      ? `${setting} (set in ${source})`
+      : "unset: a session that skips permission prompts holds peer messages, and agentwire queues them for its hook; other sessions accept them");
+    return 0;
+  }
+  if (![...INBOUND, "unset"].includes(value)) fail(`usage: agentwire inbound [${INBOUND.join("|")}|unset] [--project DIR] [--dry-run]`);
+
+  const before = readJson(target, exists(target) ? null : {});
+  if (before === null) fail(`${target} is not valid JSON; fix it by hand first`);
+  const cfg = structuredClone(before);
+  if (value === "unset") delete cfg.crossSessionInbound;
+  else cfg.crossSessionInbound = value;
+  if (value === "accept")
+    note("accept lets any program on this machine start work in a Claude session that skips permission prompts" +
+      (project ? ", in this project only" : ", in every project"));
+  writeConfig(target, cfg, opts);
+  if (!opts.dryRun) note("restart the Claude sessions it applies to; a running session keeps the mode it started with");
+  return 0;
+}
+
 // ---- argument parsing --------------------------------------------------------
 
 function parse(argv) {
@@ -894,6 +953,7 @@ if (cmd === "list") cmdList(opts);
 else if (cmd === "whoami") cmdWhoami();
 else if (cmd === "install") cmdInstall(opts, true);
 else if (cmd === "uninstall") cmdInstall(opts, false);
+else if (cmd === "inbound") process.exit(cmdInbound(args[0], opts));
 else if (cmd === "hook") await cmdHook(args[0], args[1]);
 else if (cmd === "start") {
   const [agent, message] = args;

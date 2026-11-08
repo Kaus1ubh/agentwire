@@ -55,7 +55,7 @@ project's settings instead, and `npx agentwire-cli uninstall` removes only what 
 
 | Agent | Chat in the desktop app or editor | CLI session |
 |---|---|---|
-| Claude Code | delivered through the session's own inbox: idle runs a turn, busy reads it between tool calls. A session that skips permission prompts holds it until the user approves it, and `send` prints `held` | the same while it runs; otherwise resumed with `claude -p --resume` |
+| Claude Code | delivered through the session's own inbox: idle runs a turn, busy reads it between tool calls. A session that would hold it for approval (it skips permission prompts) gets it through the agentwire hook instead, with the user's next prompt or its next tool call | the same while it runs; otherwise resumed with `claude -p --resume` |
 | Codex | idle or busy: delivered by `codex queue` | `codex exec resume`, as long as no terminal has it open |
 | Antigravity | delivered at its next step, or with the user's next prompt when idle | idle: runs a turn; busy: at its next step |
 | Cursor | delivered at its next step, or with the user's next prompt when idle | idle: runs a turn; busy: not reached, because the Cursor CLI runs no hooks headless |
@@ -112,11 +112,15 @@ stop the message from arriving.
   sent the message.
 - A running Claude session is reached the way another Claude session would reach it: with the peer
   token it publishes for that purpose, never its own child token. Claude Code marks the message as
-  coming from another session and applies that session's `crossSessionInbound` setting, and a
-  session that skips permission prompts holds it for the user. To deliver messages directly, add
-  `"crossSessionInbound": "accept"` inside the outer braces of `~/.claude/settings.json`, or the
-  project's `.claude/settings.local.json` for one project, then restart that session. Any local
-  agent can then start work in a session that skips prompts, so prefer the per-project setting.
+  coming from another session and applies that session's `crossSessionInbound` setting. A session
+  that skips permission prompts would hold it for an approval that the desktop app may never show,
+  so `send` checks first and leaves the message for the agentwire hook instead (`install --hooks`).
+  It arrives as context with the next prompt or tool call and starts no turn of its own.
+- To deliver straight into such a session instead, run `npx agentwire-cli inbound accept --project
+  <dir>` (or without `--project` for every project), then restart that session. Any local program
+  can then start work in a session that skips prompts, so prefer one project. `inbound` with no value
+  shows the current setting, and `inbound unset` removes it. agentwire changes this only when you run
+  `inbound`; `send` never does.
 - The receiver tells the user that a message arrived, and every delivery is logged in
   `~/.agentwire/deliveries.log` with its sender, session and size.
 - Messages over 16 KB are refused, and a session with 20 messages waiting accepts no more.

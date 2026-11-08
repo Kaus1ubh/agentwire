@@ -158,30 +158,98 @@ test("a running Claude session gets the message through its own inbox, as a peer
   assert.match(frame.message.content, /to reply: npx agentwire-cli send codex abc/);
 });
 
-test("a Claude session that skips permission prompts is reported as holding the message", async () => {
-  const pipe = process.platform === "win32" ? `\\\\.\\pipe\\agentwire-held-${process.pid}` : path.join(home, "held.sock");
-  const server = net.createServer((s) => s.resume());
+// A running session that skips permission prompts, in its own project folder, plus a socket that
+// records whatever reaches it. `settings` goes into the project's .claude/settings.local.json.
+async function heldSession(name, settings) {
+  const pipe = process.platform === "win32" ? `\\\\.\\pipe\\agentwire-${name}-${process.pid}` : path.join(home, `${name}.sock`);
+  const received = [];
+  const server = net.createServer((s) => {
+    let buf = "";
+    s.on("data", (d) => (buf += d));
+    s.on("end", () => received.push(buf));
+  });
   await new Promise((resolve) => server.listen(pipe, resolve));
+  const cwd = path.join(home, `${name}-proj`);
+  fs.mkdirSync(cwd, { recursive: true });
+  if (settings) write(path.join(cwd, ".claude", "settings.local.json"), JSON.stringify(settings));
   const sessions = path.join(home, ".claude", "sessions");
-  const transcript = path.join(home, ".claude", "projects", "held-proj", "c-held.jsonl");
+  const transcript = path.join(home, ".claude", "projects", `${name}-proj`, `${name}.jsonl`);
   write(path.join(sessions, `${process.pid}.json`),
-    JSON.stringify({ pid: process.pid, sessionId: "c-held", messagingSocketPath: pipe, status: "busy" }));
+    JSON.stringify({ pid: process.pid, sessionId: name, messagingSocketPath: pipe, status: "busy", cwd }));
   write(path.join(sessions, `${process.pid}.${"a".repeat(64)}.key`), JSON.stringify({ peerToken: "b".repeat(32) }));
   write(transcript, JSON.stringify({ type: "user", permissionMode: "default" }) + "\n" +
-    JSON.stringify({ type: "user", permissionMode: "bypassPermissions" }) + "\n" +
+    JSON.stringify({ type: "user", permissionMode: "bypassPermissions", cwd }) + "\n" +
     // long tool output after the last prompt pushes its mode more than a read chunk back
     JSON.stringify({ type: "user", toolUseResult: "x".repeat(1536 * 1024) }) + "\n");
+  return {
+    cwd, received,
+    done() {
+      server.close();
+      fs.rmSync(sessions, { recursive: true, force: true });
+      fs.rmSync(path.dirname(transcript), { recursive: true, force: true });
+    },
+  };
+}
 
-  const r = await relayAsync(["send", "claude", "c-held", "hi"]);
-  server.close();
-  fs.rmSync(sessions, { recursive: true, force: true });
-  fs.rmSync(path.dirname(transcript), { recursive: true, force: true });
+test("a Claude session that would hold a message gets it through the hook inbox instead", async () => {
+  const s = await heldSession("c-held");
+  const r = await relayAsync(["send", "claude", "c-held", "token H1", "--from", "codex:abc"]);
+  s.done();
   assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^held: claude c-held/);
-  assert.match(r.stderr, /crossSessionInbound/);
-  assert.match(r.stderr, /Save the message to a file/);
-  assert.match(r.stderr, /agentwire start claude/);
-  assert.doesNotMatch(r.stdout, /delivered/);
+  assert.match(r.stdout, /^queued: claude c-held holds messages from other sessions/);
+  assert.match(r.stdout, /next prompt or tool call/);
+  assert.deepEqual(s.received, []); // the socket was never used
+  assert.match(r.stderr, /install --hooks --project ".*c-held-proj"/); // no hook there yet
+  assert.match(r.stderr, /inbound accept --project ".*c-held-proj"/);
+
+  const ctx = hook("claude", "UserPromptSubmit", { session_id: "c-held" }).hookSpecificOutput.additionalContext;
+  assert.match(ctx, /token H1/);
+  assert.match(fs.readFileSync(path.join(home, ".agentwire", "deliveries.log"), "utf8"), /"id":"c-held","event":"queued"/);
+});
+
+test("crossSessionInbound accept sends straight in, and refuse fails", async () => {
+  const a = await heldSession("c-accept", { crossSessionInbound: "accept" });
+  const ok = await relayAsync(["send", "claude", "c-accept", "token A1"]);
+  a.done();
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /delivered: claude c-accept reads it between tool calls/);
+  assert.match(a.received[0], /token A1/);
+
+  const f = await heldSession("c-refuse", { crossSessionInbound: "refuse" });
+  const no = await relayAsync(["send", "claude", "c-refuse", "token F1"]);
+  f.done();
+  assert.equal(no.status, 1);
+  assert.match(no.stderr, /refuses messages from other sessions/);
+  assert.deepEqual(f.received, []);
+});
+
+test("inbound shows, sets and unsets crossSessionInbound, and only when asked", () => {
+  const project = path.join(home, "inbound-proj");
+  const local = path.join(project, ".claude", "settings.local.json");
+  write(local, JSON.stringify({ permissions: { allow: ["Read"] } }));
+
+  assert.match(relay(["inbound", "--project", project]).stdout, /^unset/);
+
+  const dry = relay(["inbound", "--dry-run", "accept", "--project", project]);
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /would write .*settings\.local\.json/);
+  assert.match(dry.stderr, /any program on this machine/);
+  assert.equal(JSON.parse(fs.readFileSync(local, "utf8")).crossSessionInbound, undefined);
+
+  assert.equal(relay(["inbound", "accept", "--project", project]).status, 0);
+  const set = JSON.parse(fs.readFileSync(local, "utf8"));
+  assert.equal(set.crossSessionInbound, "accept");
+  assert.deepEqual(set.permissions, { allow: ["Read"] }); // other settings kept
+  assert.ok(fs.existsSync(`${local}.agentwire-backup`));
+  assert.match(relay(["inbound", "--project", project]).stdout, /^accept \(set in .*settings\.local\.json\)/);
+
+  assert.equal(relay(["inbound", "unset", "--project", project]).status, 0);
+  assert.equal(JSON.parse(fs.readFileSync(local, "utf8")).crossSessionInbound, undefined);
+
+  assert.equal(relay(["inbound", "hold"]).status, 0); // global scope
+  assert.equal(JSON.parse(fs.readFileSync(path.join(home, ".claude", "settings.json"), "utf8")).crossSessionInbound, "hold");
+  relay(["inbound", "unset"]);
+  assert.match(relay(["inbound", "sometimes"]).stderr, /usage: agentwire inbound/);
 });
 
 test("unreachable sessions fall back to the inbox, delivered once as context", () => {
