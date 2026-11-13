@@ -77,6 +77,10 @@ permission rules.
 | Antigravity | no | `agy --conversation <id>` |
 | Cursor | with `--open`: Cursor shows the prompt for approval, then opens it in a new chat of its current project for you to send | `cursor-agent --resume <id>` |
 
+Headless Codex starts read-only unless its config sets `sandbox_mode`, so a handoff that has to
+change files can't. Pass `--sandbox workspace-write` (or `read-only`, `danger-full-access`) to
+choose for that one session.
+
 In a new conversation, Antigravity often runs a tool before it answers, and its headless mode
 denies tools it cannot ask about, so `start agy` can come back without a reply. The conversation
 is still created, and `send` reaches it as usual. Cursor asks once whether to trust a folder:
@@ -134,7 +138,7 @@ stop the message from arriving.
 ```
 agentwire list [--agent claude|codex|agy|cursor] [--cwd DIR] [--limit N]
 agentwire send AGENT SESSION_ID MESSAGE [--wake] [--from AGENT:ID]
-agentwire start AGENT MESSAGE [--cwd DIR] [--open]
+agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]
 agentwire whoami
 agentwire install [--hooks] [--project DIR] [--dry-run]
 agentwire uninstall [--project DIR] [--dry-run]

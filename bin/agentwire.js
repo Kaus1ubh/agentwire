@@ -17,7 +17,7 @@ const USAGE = `agentwire: message other coding-agent sessions on this machine
 
   agentwire list [--agent NAME] [--cwd DIR] [--limit N]
   agentwire send AGENT SESSION_ID MESSAGE [--wake] [--from AGENT:ID]
-  agentwire start AGENT MESSAGE [--cwd DIR] [--open]
+  agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]
   agentwire whoami
   agentwire install [--hooks] [--project DIR] [--dry-run]
   agentwire uninstall [--project DIR] [--dry-run]
@@ -30,6 +30,10 @@ send     An idle session answers right away and you get its reply. A busy sessio
          was not already doing.
 --wake   Also let a busy session act on the message when its current turn ends, instead of
          only reading it. Use it only when you mean it: the receiver keeps working on its own.
+
+--sandbox  Codex only: read-only, workspace-write or danger-full-access for the new session.
+         Without it, Codex uses sandbox_mode from its config, and headless Codex otherwise
+         starts read-only, so a handoff that has to change files cannot.
 
 inbound  Shows or sets Claude Code's crossSessionInbound, for all projects or with --project for
          one. A running Claude session that would hold a message gets it through the agentwire
@@ -704,6 +708,8 @@ function openUrl(url) {
   spawnSync(cmd, args, { stdio: "ignore" });
 }
 
+const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
+
 function cmdStart(agent, message, opts) {
   if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES)
     fail(`message is over ${MAX_MESSAGE_BYTES / 1024} KB; put the content in a file and send its path`);
@@ -727,7 +733,8 @@ function cmdStart(agent, message, opts) {
     ({ status } = r); id = d.session_id; reply = d.result; watch = `claude --resume ${id}`;
   } else if (agent === "codex") {
     const before = new Set(codexRollouts().keys());
-    const r = capture([tool("codex"), "exec", "--skip-git-repo-check", text], cwd);
+    const sandbox = opts.sandbox ? ["--sandbox", opts.sandbox] : [];
+    const r = capture([tool("codex"), "exec", "--skip-git-repo-check", ...sandbox, text], cwd);
     status = r.status; reply = r.out.trim();
     id = [...codexRollouts().keys()].find((k) => !before.has(k));
     watch = `codex resume ${id}`;
@@ -938,6 +945,7 @@ function parse(argv) {
     else if (a === "--wake") opts.wake = true;
     else if (a === "--hooks") opts.hooks = true;
     else if (a === "--open") opts.open = true;
+    else if (a === "--sandbox") opts.sandbox = argv[++i];
     else if (a === "--project") opts.project = argv[++i];
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--log") process.env.AGENTWIRE_HOOK_LOG = argv[++i];
@@ -957,7 +965,11 @@ else if (cmd === "inbound") process.exit(cmdInbound(args[0], opts));
 else if (cmd === "hook") await cmdHook(args[0], args[1]);
 else if (cmd === "start") {
   const [agent, message] = args;
-  if (!LISTERS[agent] || message === undefined) fail("usage: agentwire start AGENT MESSAGE [--cwd DIR] [--open]");
+  if (!LISTERS[agent] || message === undefined) fail("usage: agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]");
+  if (opts.sandbox !== undefined) {
+    if (agent !== "codex") fail("--sandbox is for codex; the other agents take their permission mode from their own settings");
+    if (!SANDBOX_MODES.includes(opts.sandbox)) fail(`--sandbox must be one of ${SANDBOX_MODES.join(", ")}`);
+  }
   process.exit(cmdStart(agent, message, opts));
 } else if (cmd === "send") {
   const [agent, id, message] = args;

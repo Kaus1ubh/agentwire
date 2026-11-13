@@ -306,6 +306,11 @@ test("oversized messages and floods are refused", () => {
   assert.match(relay(["send", "agy", "a-app", "one too many"]).stderr, /20 messages are already waiting/);
 });
 
+test("start --sandbox is checked before anything runs", () => {
+  assert.match(relay(["start", "claude", "hi", "--sandbox", "workspace-write"]).stderr, /--sandbox is for codex/);
+  assert.match(relay(["start", "codex", "hi", "--sandbox", "write"]).stderr, /must be one of read-only, workspace-write/);
+});
+
 test("install writes hooks, keeps other hooks, and uninstall removes only ours", () => {
   const project = path.join(home, "proj");
   write(path.join(project, ".claude", "settings.json"),
