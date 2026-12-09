@@ -26,6 +26,11 @@ npx agentwire-cli send codex <id> "message"
 - **`--wake`:** a busy receiver also acts on the message when its current turn ends. Use it only
   when the receiver should keep working without the user. Never use it for anything the user
   has not asked for.
+- **`--detach`:** when `send` or `start` would run a turn here, start it in the background and
+  return at once with the session ID and a log path. Use it for any handoff that may run longer
+  than your tool-call timeout, Codex above all. Never wrap `send` or `start` in `timeout`,
+  because killing agentwire can kill the receiver mid-turn. `start --name TITLE` labels the new
+  session in `list`.
 
 Queued messages need the agentwire hooks (`npx agentwire-cli install --hooks`). `send` says so when
 they are missing.

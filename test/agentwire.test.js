@@ -12,8 +12,8 @@ import { DatabaseSync } from "node:sqlite";
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "agentwire.js");
 let home;
 
-function relay(args, input) {
-  const env = { ...process.env, AGENTWIRE_HOME: home, PATH: "", LOCALAPPDATA: home };
+function relay(args, input, extraEnv = {}) {
+  const env = { ...process.env, AGENTWIRE_HOME: home, PATH: "", LOCALAPPDATA: home, ...extraEnv };
   delete env.CLAUDE_CODE_SESSION_ID;
   delete env.CODEX_THREAD_ID;
   return spawnSync(process.execPath, [BIN, ...args], { env, encoding: "utf8", input });
@@ -90,6 +90,84 @@ before(() => {
 });
 
 after(() => fs.rmSync(home, { recursive: true, force: true }));
+
+// A stand-in `codex`: the node binary under that name. `codex exec ...` then makes node run a
+// file called `exec` in the working folder, which plays the agent.
+function fakeCodex(workdir, script) {
+  const bin = path.join(home, "fakebin");
+  const exe = path.join(bin, process.platform === "win32" ? "codex.exe" : "codex");
+  if (!fs.existsSync(exe)) {
+    fs.mkdirSync(bin, { recursive: true });
+    try { fs.linkSync(process.execPath, exe); } catch { fs.copyFileSync(process.execPath, exe); }
+  }
+  write(path.join(workdir, "exec"), script);
+  return bin;
+}
+
+const until = async (check, ms) => {
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100)))
+    if (check()) return true;
+  return check();
+};
+
+test("start --detach returns once the session exists, while its turn keeps running", async () => {
+  const work = fs.mkdtempSync(path.join(home, "work-"));
+  const bin = fakeCodex(work, `
+    const fs = require("fs"), path = require("path");
+    const dir = path.join(process.env.AGENTWIRE_HOME, ".codex", "sessions", "2026", "12", "09");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "rollout-2026-12-09T10-00-00-x-detached.jsonl"),
+      JSON.stringify({ payload: { originator: "codex_exec", cwd: process.cwd() } }) + "\\n");
+    console.log("working on it");
+    setTimeout(() => fs.writeFileSync("done", JSON.stringify(process.argv.slice(2))), 4000);
+  `);
+  const t0 = Date.now();
+  const r = relay(["start", "codex", "do the thing", "--cwd", work, "--detach", "--name", "RA mocks"], undefined, { PATH: bin });
+  const took = Date.now() - t0;
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /started codex x-detached/);
+  assert.ok(took < 4000, `took ${took} ms`);
+  assert.ok(!fs.existsSync(path.join(work, "done")), "returned only after the child finished");
+  const log = r.stdout.match(/log:\s+(.+)/)[1].trim();
+
+  // the turn outlives agentwire, and its output lands in the log
+  assert.ok(await until(() => fs.existsSync(path.join(work, "done")), 10_000), "the detached child did not finish");
+  assert.match(fs.readFileSync(log, "utf8"), /working on it/);
+  assert.match(JSON.parse(fs.readFileSync(path.join(work, "done"), "utf8")).at(-1), /do the thing/);
+  assert.match(relay(["list", "--agent", "codex"]).stdout, /x-detached .*RA mocks/);
+});
+
+test("send --detach returns while the resumed turn runs", async () => {
+  const work = fs.mkdtempSync(path.join(home, "work-"));
+  write(path.join(home, ".codex", "sessions", "2026", "12", "09", "rollout-2026-12-09T11-00-00-x-resume.jsonl"),
+    JSON.stringify({ payload: { originator: "codex_exec", cwd: work } }) + "\n");
+  const bin = fakeCodex(work, `
+    setTimeout(() => require("fs").writeFileSync("done", JSON.stringify(process.argv.slice(2))), 4000);
+  `);
+  const t0 = Date.now();
+  const r = relay(["send", "codex", "x-resume", "keep going", "--detach"], undefined, { PATH: bin });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(Date.now() - t0 < 4000);
+  assert.match(r.stdout, /running: codex x-resume/);
+  assert.ok(!fs.existsSync(path.join(work, "done")));
+  assert.ok(await until(() => fs.existsSync(path.join(work, "done")), 10_000));
+  const args = JSON.parse(fs.readFileSync(path.join(work, "done"), "utf8"));
+  assert.deepEqual(args.slice(0, 3), ["--skip-git-repo-check", "resume", "x-resume"]);
+  assert.match(args[3], /keep going/);
+});
+
+test("Codex titles skip the AGENTS.md, environment and agentwire preambles", () => {
+  const user = (text) => JSON.stringify({ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } });
+  write(path.join(home, ".codex", "sessions", "2026", "12", "09", "rollout-2026-12-09T12-00-00-x-agents.jsonl"), [
+    JSON.stringify({ payload: { originator: "codex_exec", cwd: "A:\\work" } }),
+    user("# AGENTS.md instructions for A:\\Programming\\Projects\\x\n\n<INSTRUCTIONS>\n# Workspace\nrules\n</INSTRUCTIONS>"),
+    user("<environment_context>\n  <cwd>A:\\work</cwd>\n</environment_context>"),
+    user("[agentwire: from claude 1234abcd; your reply goes back to them]\nBuild the RA mock tests\nmore detail"),
+  ].join("\n") + "\n");
+  const out = relay(["list", "--agent", "codex", "--limit", "50"]).stdout;
+  assert.match(out, /x-agents .*Build the RA mock tests$/m);
+  assert.doesNotMatch(out, /AGENTS\.md instructions/);
+});
 
 test("list reads every agent", () => {
   const out = relay(["list", "--limit", "50"]).stdout;
