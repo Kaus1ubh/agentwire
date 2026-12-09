@@ -19,7 +19,7 @@ const USAGE = `agentwire: message other coding-agent sessions on this machine
   agentwire send AGENT SESSION_ID MESSAGE [--wake] [--detach] [--from AGENT:ID]
   agentwire start AGENT MESSAGE [--cwd DIR] [--name TITLE] [--detach] [--open] [--sandbox MODE]
   agentwire whoami
-  agentwire install [--hooks] [--project DIR] [--dry-run]
+  agentwire install [--hooks] [--project DIR] [--no-path] [--dry-run]
   agentwire uninstall [--project DIR] [--dry-run]
   agentwire inbound [accept|hold|refuse|unset] [--project DIR] [--dry-run]
 
@@ -43,7 +43,9 @@ inbound  Shows or sets Claude Code's crossSessionInbound, for all projects or wi
 --detach Run the receiver's turn in the background and return once it has started. Prints the
          session ID and a log file that collects its output. Without it, send and start wait
          for the turn to end, and killing agentwire (a timeout, Ctrl+C) can kill the turn too.
---name   A title for the new session in \`agentwire list\`.`;
+--name   A title for the new session in \`agentwire list\`.
+install  Installs the skill, and with --hooks the hooks. It also runs npm install -g agentwire-cli
+         when \`agentwire\` is not yet a command here, so it works in any terminal; --no-path skips that.`;
 
 // node:sqlite still prints an ExperimentalWarning on some Node versions
 const emit = process.emitWarning;
@@ -322,9 +324,9 @@ function cursorSessions() {
 
 // ---- running agent CLIs ------------------------------------------------------
 
-function which(cmd) {
+function which(cmd, keepDir = () => true) {
   const exts = process.platform === "win32" ? (process.env.PATHEXT || ".EXE").split(";") : [""];
-  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+  for (const dir of (process.env.PATH || "").split(path.delimiter).filter(keepDir)) {
     for (const ext of ["", ...exts]) {
       const full = path.join(dir, cmd + ext);
       if (dir && exists(full) && fs.statSync(full).isFile()) return full;
@@ -978,8 +980,37 @@ function writeConfig(file, cfg, opts) {
   fs.renameSync(`${file}.tmp`, file);
 }
 
+// `npm`, which is npm.cmd on Windows and so needs a shell there. Only fixed arguments go through it.
+const npm = (args, extra = {}) => spawnSync("npm", args, { shell: process.platform === "win32", ...extra });
+
+// Makes `agentwire` a command in every terminal, so nobody has to type `npx agentwire-cli`.
+// npm's global bin folder is where `npm install -g` puts commands, and Node's installer already
+// put that folder on PATH, so agentwire leaves PATH itself alone.
+function putOnPath(opts) {
+  // npx adds the package's bin folder from its own cache to PATH, but only while it runs
+  const found = which("agentwire", (dir) => !/[\\/]_npx[\\/]/.test(dir));
+  if (found) return console.log(`agentwire is already a command here: ${found}`);
+  const root = path.join(path.dirname(SELF), "..");
+  if (exists(path.join(root, ".git")))
+    return note(`this copy is a git checkout; to run it as \`agentwire\`, run \`npm link\` in ${root}`);
+  const version = readJson(path.join(root, "package.json"), {}).version;
+  const spec = version ? `${PKG}@${version}` : PKG;
+  console.log(`${opts.dryRun ? "would run" : "running"} npm install -g ${spec}, so \`agentwire\` works in any terminal`);
+  if (opts.dryRun) return;
+  const done = npm(["install", "-g", spec], { stdio: "inherit" });
+  if (done.error || done.status !== 0)
+    return note(`npm install -g did not finish; run \`npm install -g ${spec}\` yourself, or keep using npx`);
+  // this process's PATH is the one it started with, so ask npm where the command went
+  const prefix = String(npm(["prefix", "-g"], { encoding: "utf8" }).stdout || "").trim();
+  if (!prefix) return;
+  const bin = process.platform === "win32" ? prefix : path.join(prefix, "bin");
+  const onPath = (process.env.PATH || "").split(path.delimiter).some((d) => d && norm(d) === norm(bin));
+  if (!onPath) note(`npm put \`agentwire\` in ${bin}, which is not on PATH; add that folder to PATH, then open a new terminal`);
+}
+
 function cmdInstall(opts, add = true) {
   const project = opts.project && path.resolve(opts.project);
+  if (add && !project && opts.path !== false) putOnPath(opts);
   if (add && !project) {
     for (const [marker, sub] of [[".claude", ".claude/skills"], [".codex", ".codex/skills"],
       [".gemini", ".gemini/config/skills"], [".cursor", ".cursor/skills"]]) {
@@ -1080,6 +1111,7 @@ function parse(argv) {
     else if (a === "--name") opts.name = argv[++i];
     else if (a === "--project") opts.project = argv[++i];
     else if (a === "--dry-run") opts.dryRun = true;
+    else if (a === "--no-path") opts.path = false;
     else if (a === "--log") process.env.AGENTWIRE_HOOK_LOG = argv[++i];
     else if (a === "-h" || a === "--help") { console.log(USAGE); process.exit(0); }
     else pos.push(a);

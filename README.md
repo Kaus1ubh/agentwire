@@ -34,6 +34,12 @@ npx agentwire-cli install            # the agentwire skill, for every agent inst
 npx agentwire-cli install --hooks    # also the hooks that deliver to busy sessions and app chats
 ```
 
+`install` also makes `agentwire` a command in any terminal, so you can type `agentwire list`
+instead of `npx agentwire-cli list`. When `agentwire` isn't a command yet, it runs
+`npm install -g agentwire-cli` at the same version. npm puts global commands in a folder that
+Node's installer already added to PATH. If that folder isn't on your PATH, `install` names it.
+Pass `--no-path` to skip this step, and `npm uninstall -g agentwire-cli` removes the command.
+
 The skill alone also installs through [skills](https://skills.sh), for any agent it supports:
 `npx skills add Kaus1ubh/agentwire`. The hooks still come from `install --hooks`.
 
@@ -168,7 +174,7 @@ agentwire list [--agent claude|codex|agy|cursor] [--cwd DIR] [--limit N]
 agentwire send AGENT SESSION_ID MESSAGE [--wake] [--detach] [--from AGENT:ID]
 agentwire start AGENT MESSAGE [--cwd DIR] [--name TITLE] [--detach] [--open] [--sandbox MODE]
 agentwire whoami
-agentwire install [--hooks] [--project DIR] [--dry-run]
+agentwire install [--hooks] [--project DIR] [--no-path] [--dry-run]
 agentwire uninstall [--project DIR] [--dry-run]
 ```
 

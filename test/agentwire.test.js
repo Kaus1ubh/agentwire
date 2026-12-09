@@ -426,3 +426,63 @@ test("install --dry-run writes nothing", () => {
   assert.equal(fs.existsSync(path.join(home, ".claude", "skills")), false);
   assert.equal(fs.existsSync(path.join(home, ".cursor", "hooks.json")), false);
 });
+
+// A copy of the package as npm installs it: no .git beside it. And a stand-in `npm` that records
+// what it was asked to do, and answers `npm prefix -g` with its own folder.
+function packagedCopy() {
+  const root = path.join(home, "pkg");
+  if (!fs.existsSync(root)) {
+    const src = path.join(path.dirname(BIN), "..");
+    for (const f of ["bin/agentwire.js", "package.json", "skills/agentwire/SKILL.md"])
+      write(path.join(root, f), fs.readFileSync(path.join(src, f)));
+  }
+  return path.join(root, "bin", "agentwire.js");
+}
+
+function fakeNpm() {
+  const prefix = fs.mkdtempSync(path.join(home, "npm-"));
+  const win = process.platform === "win32";
+  const bin = win ? prefix : path.join(prefix, "bin");
+  if (win) write(path.join(bin, "npm.cmd"),
+    `@if "%1"=="prefix" (echo ${prefix}) else (echo %*>>"${path.join(prefix, "calls.txt")}")\r\n`);
+  else {
+    write(path.join(bin, "npm"), `#!/bin/sh\nif [ "$1" = prefix ]; then echo "${prefix}"; else echo "$@" >> "${path.join(prefix, "calls.txt")}"; fi\n`);
+    fs.chmodSync(path.join(bin, "npm"), 0o755);
+  }
+  const calls = () => (fs.existsSync(path.join(prefix, "calls.txt")) ? fs.readFileSync(path.join(prefix, "calls.txt"), "utf8").trim() : "");
+  return { bin, calls };
+}
+
+function installFrom(script, args, PATH) {
+  const env = { ...process.env, AGENTWIRE_HOME: home, PATH, LOCALAPPDATA: home };
+  return spawnSync(process.execPath, [script, "install", ...args], { env, encoding: "utf8" });
+}
+
+test("install puts agentwire on PATH through npm install -g, at its own version", () => {
+  const npm = fakeNpm();
+  const { version } = JSON.parse(fs.readFileSync(path.join(path.dirname(BIN), "..", "package.json"), "utf8"));
+  const r = installFrom(packagedCopy(), [], npm.bin);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /running npm install -g agentwire-cli@/);
+  assert.equal(npm.calls(), `install -g agentwire-cli@${version}`);
+  assert.doesNotMatch(r.stderr, /not on PATH/); // npm's folder is on PATH, so nothing to add
+  assert.match(r.stdout, /installed .*SKILL\.md/); // the skill still installs
+});
+
+test("install leaves PATH alone with --no-path, with --dry-run, or when agentwire is already a command", () => {
+  const npm = fakeNpm();
+  assert.match(installFrom(packagedCopy(), ["--dry-run"], npm.bin).stdout, /would run npm install -g/);
+  installFrom(packagedCopy(), ["--no-path"], npm.bin);
+  const have = path.join(home, "have-agentwire");
+  write(path.join(have, process.platform === "win32" ? "agentwire.cmd" : "agentwire"), "");
+  const r = installFrom(packagedCopy(), [], [have, npm.bin].join(path.delimiter));
+  assert.match(r.stdout, /already a command here/);
+  assert.equal(npm.calls(), "");
+});
+
+test("install from a git checkout suggests npm link instead of installing from npm", () => {
+  const npm = fakeNpm();
+  const r = relay(["install"], undefined, { PATH: npm.bin });
+  assert.match(r.stderr, /git checkout; .*npm link/);
+  assert.equal(npm.calls(), "");
+});
