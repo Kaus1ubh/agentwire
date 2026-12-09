@@ -2,7 +2,7 @@
 // agentwire: find and message local Claude Code, Codex, Antigravity and Cursor agent sessions.
 // One file, zero dependencies; node:sqlite works without a flag from Node 22.13.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
@@ -16,8 +16,8 @@ const PKG = "agentwire-cli";
 const USAGE = `agentwire: message other coding-agent sessions on this machine
 
   agentwire list [--agent NAME] [--cwd DIR] [--limit N]
-  agentwire send AGENT SESSION_ID MESSAGE [--wake] [--from AGENT:ID]
-  agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]
+  agentwire send AGENT SESSION_ID MESSAGE [--wake] [--detach] [--from AGENT:ID]
+  agentwire start AGENT MESSAGE [--cwd DIR] [--name TITLE] [--detach] [--open] [--sandbox MODE]
   agentwire whoami
   agentwire install [--hooks] [--project DIR] [--dry-run]
   agentwire uninstall [--project DIR] [--dry-run]
@@ -38,7 +38,12 @@ send     An idle session answers right away and you get its reply. A busy sessio
 inbound  Shows or sets Claude Code's crossSessionInbound, for all projects or with --project for
          one. A running Claude session that would hold a message gets it through the agentwire
          hook instead; "accept" delivers it straight in, but lets any local program start work
-         in a session that skips permission prompts. Only you set this; send never does.`;
+         in a session that skips permission prompts. Only you set this; send never does.
+
+--detach Run the receiver's turn in the background and return once it has started. Prints the
+         session ID and a log file that collects its output. Without it, send and start wait
+         for the turn to end, and killing agentwire (a timeout, Ctrl+C) can kill the turn too.
+--name   A title for the new session in \`agentwire list\`.`;
 
 // node:sqlite still prints an ExperimentalWarning on some Node versions
 const emit = process.emitWarning;
@@ -60,6 +65,10 @@ const P = {
 };
 const INBOX = path.join(P.own, "inbox");
 const DELIVERY_LOG = path.join(P.own, "deliveries.log");
+const LOGS = path.join(P.own, "logs");
+const NAMES = path.join(P.own, "names.json");
+// how long a detached start waits for the new session to show its ID
+const DETACH_ID_WAIT_MS = Number(process.env.AGENTWIRE_DETACH_WAIT_MS) || 30_000;
 const HOOK_SCRIPT = path.join(P.own, "bin", "agentwire.mjs");
 
 // A Claude transcript written this recently may belong to a session mid-turn,
@@ -205,13 +214,29 @@ function codexSessions() {
   return rows;
 }
 
-// the first user message that is not injected context such as <environment_context>
+// Codex puts context ahead of the first real message: the AGENTS.md text under a
+// "# AGENTS.md instructions for <folder>" heading, and blocks such as <environment_context>.
+// agentwire's own sender label is not the message either.
+function stripPreamble(text) {
+  let rest = String(text).trim(), before;
+  do {
+    before = rest;
+    rest = rest
+      .replace(/^# AGENTS\.md instructions for [^\n]*\n\s*<INSTRUCTIONS>[\s\S]*?<\/INSTRUCTIONS>/, "")
+      .replace(/^<([A-Za-z_][\w-]*)[^>]*>[\s\S]*?<\/\1>/, "")
+      .replace(/^\[agentwire[^\]\n]*\][^\n]*/, "")
+      .trim();
+  } while (rest !== before);
+  return rest;
+}
+
+// the first line of the first user message that is not injected context
 function codexFirstPrompt(file) {
   for (const line of readSlice(file, 0, 256 * 1024).split("\n")) {
     if (!line.includes('"role":"user"')) continue;
     try {
-      const text = (JSON.parse(line).payload?.content || []).map((c) => c.text || "").join(" ").trim();
-      if (text && !text.startsWith("<")) return text.replace(/\s+/g, " ");
+      const text = stripPreamble((JSON.parse(line).payload?.content || []).map((c) => c.text || "").join("\n"));
+      if (text) return text.split("\n")[0].trim();
     } catch {}
   }
   return "";
@@ -330,12 +355,55 @@ function agentEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([k]) => !SESSION_VARS.test(k)));
 }
 
-function run(argv, cwd) {
+// Runs the agent and waits for its turn to end. The agent is this process's child, so a caller
+// that kills agentwire (a timeout, Ctrl+C, a tree kill) can take the turn down with it; --detach
+// avoids that.
+function runSync(argv, cwd) {
   const [cmd, ...args] = argv;
   if (/\.(cmd|bat)$/i.test(cmd)) fail(`${cmd} is a batch file; refusing to pass a message through cmd.exe`);
   const done = spawnSync(cmd, args, { stdio: "inherit", cwd, env: agentEnv() });
   if (done.error) fail(done.error.message);
   return done.status ?? 1;
+}
+
+// Starts the agent in the background with its output in a log file. agentwire exits soon after,
+// so a later kill of agentwire's process tree no longer reaches the agent. Resolves once the
+// process has started; a missing binary fails here instead.
+function launch(argv, cwd, label) {
+  const [cmd, ...args] = argv;
+  if (/\.(cmd|bat)$/i.test(cmd)) fail(`${cmd} is a batch file; refusing to pass a message through cmd.exe`);
+  fs.mkdirSync(LOGS, { recursive: true });
+  const log = path.join(LOGS, `${safe(label)}-${new Date().toISOString().replace(/[:.]/g, "-")}.log`);
+  const fd = fs.openSync(log, "a");
+  const child = spawn(cmd, args, { cwd, env: agentEnv(), detached: true, windowsHide: true, stdio: ["ignore", fd, fd] });
+  return new Promise((resolve) => {
+    child.once("error", (e) => { fs.closeSync(fd); fail(e.message); });
+    child.once("spawn", () => {
+      fs.closeSync(fd); // the child holds its own handle
+      resolve({ child, log });
+    });
+  });
+}
+
+// Polls `find` until it returns something, the child exits, or the wait runs out.
+function waitFor(find, child, ms = DETACH_ID_WAIT_MS) {
+  let exited = child.exitCode !== null;
+  child.once("exit", () => (exited = true));
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const tick = () => {
+      const found = find();
+      if (found || exited || Date.now() - started > ms) return resolve(found);
+      setTimeout(tick, 200);
+    };
+    tick();
+  });
+}
+
+// The last step of a detached send or start: stop watching the child so agentwire can exit.
+function release(child) {
+  child.removeAllListeners("exit");
+  child.unref();
 }
 
 function tool(name) {
@@ -461,7 +529,9 @@ function stamp(ms) {
 }
 
 function cmdList(opts) {
+  const names = readJson(NAMES, {});
   let rows = (opts.agent ? [opts.agent] : Object.keys(LISTERS)).flatMap((a) => LISTERS[a]());
+  for (const r of rows) r.title = names[`${r.agent}:${r.id}`] || r.title;
   if (opts.cwd) rows = rows.filter((r) => r.cwd && norm(r.cwd) === norm(opts.cwd));
   rows.sort((a, b) => b.updated - a.updated);
   for (const r of rows.slice(0, opts.limit)) {
@@ -533,8 +603,16 @@ const signedSync = (from, message) => {
 const signedAsync = (from, message) =>
   from ? `[agentwire from ${from.replace(":", " ")}]\n${message}\n\n(to reply: npx ${PKG} send ${from.replace(":", " ")} "...")` : message;
 
-function sendNow(agent, id, message, from) {
-  const text = signedSync(from, message);
+async function sendNow(agent, id, message, from, detach) {
+  // a detached turn's reply goes to a log nobody reads back to the sender, so the receiver is
+  // told how to answer, as with queued messages
+  const text = detach ? signedAsync(from, message) : signedSync(from, message);
+  const run = !detach ? runSync : async (argv, cwd) => {
+    const { child, log } = await launch(argv, cwd, `${agent}-${id}`);
+    release(child);
+    console.log(`running: ${agent} ${id} works on it in the background\n  log: ${log}`);
+    return 0;
+  };
   if (agent === "claude") return run([tool("claude"), "-p", "--resume", id, text]);
   if (agent === "codex") {
     const file = codexRollouts().get(id);
@@ -658,7 +736,7 @@ function cmdSend(agent, id, message, opts) {
 
   // Idle and reachable: run a turn now, the same as the user typing it. Codex always goes this
   // way, because `codex queue` already waits for a busy thread on its own.
-  if (!blocker || agent === "codex") return sendNow(agent, id, message, from);
+  if (!blocker || agent === "codex") return sendNow(agent, id, message, from, opts.detach);
 
   queueForHook(agent, id, message, from, opts, null, opts.wake
     ? `queued: ${agent} ${id} will act on it when its current turn ends (${blocker})`
@@ -710,7 +788,7 @@ function openUrl(url) {
 
 const SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
 
-function cmdStart(agent, message, opts) {
+async function cmdStart(agent, message, opts) {
   if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES)
     fail(`message is over ${MAX_MESSAGE_BYTES / 1024} KB; put the content in a file and send its path`);
   const cwd = path.resolve(opts.cwd || process.cwd());
@@ -725,6 +803,8 @@ function cmdStart(agent, message, opts) {
     console.log("asked Cursor to open a new chat with the handoff; approve it there, then press send");
     return 0;
   }
+
+  if (opts.detach) return startDetached(agent, signedAsync(from, message), cwd, opts);
 
   let id, reply, watch, status;
   if (agent === "claude") {
@@ -759,8 +839,58 @@ function cmdStart(agent, message, opts) {
 
   if (reply) console.log(reply);
   if (!id) fail("the session ran, but its ID could not be found");
+  if (opts.name) saveName(agent, id, opts.name);
   console.log(`\nstarted ${agent} ${id} in ${cwd}\n  continue: npx ${PKG} send ${agent} ${id} "..."\n  watch:    ${watch}`);
   return status;
+}
+
+function saveName(agent, id, name) {
+  const names = readJson(NAMES, {});
+  names[`${agent}:${id}`] = name;
+  fs.mkdirSync(P.own, { recursive: true });
+  fs.writeFileSync(`${NAMES}.tmp`, JSON.stringify(names, null, 2) + "\n");
+  fs.renameSync(`${NAMES}.tmp`, NAMES);
+}
+
+// start --detach: the first turn runs in the background with its output in a log. agentwire
+// returns once the new session's ID is known: Claude takes one up front, Cursor makes the chat
+// first, and Codex and agy are watched until the new session appears.
+async function startDetached(agent, text, cwd, opts) {
+  let id, watch, child, log;
+  if (agent === "claude") {
+    id = crypto.randomUUID();
+    ({ child, log } = await launch([tool("claude"), "-p", "--session-id", id, text], cwd, `claude-${id}`));
+    watch = `claude --resume ${id}`;
+  } else if (agent === "codex") {
+    const before = new Set(codexRollouts().keys());
+    const sandbox = opts.sandbox ? ["--sandbox", opts.sandbox] : [];
+    ({ child, log } = await launch([tool("codex"), "exec", "--skip-git-repo-check", ...sandbox, text], cwd, "codex-start"));
+    id = await waitFor(() => [...codexRollouts().keys()].find((k) => !before.has(k)), child);
+    watch = `codex resume ${id}`;
+  } else if (agent === "agy") {
+    const before = new Set(agySessions().map((r) => r.id));
+    ({ child, log } = await launch([tool("agy"), "-p", text, "--output-format", "json"], cwd, "agy-start"));
+    id = await waitFor(() => agySessions().find((r) => !before.has(r.id))?.id, child);
+    watch = `agy --conversation ${id}`;
+  } else if (agent === "cursor") {
+    const cmd = cursorCommand();
+    if (!cmd) fail("`cursor-agent` is not on PATH");
+    id = capture([...cmd, "create-chat"], cwd).out.trim().split("\n").pop().trim();
+    if (!id) fail("Cursor did not return a chat ID");
+    ({ child, log } = await launch([...cmd, "--resume", id, "-p", text, "--output-format", "text"], cwd, `cursor-${id}`));
+    watch = `cursor-agent --resume ${id}`;
+  }
+  const exitedEarly = child.exitCode !== null;
+  release(child);
+  if (!id) {
+    console.log(`started ${agent} in ${cwd}, but its session ID did not show up yet\n  log:   ${log}\n  find:  npx ${PKG} list --agent ${agent} --cwd ${JSON.stringify(cwd)}`);
+    return exitedEarly && child.exitCode ? child.exitCode : 0;
+  }
+  if (opts.name) saveName(agent, id, opts.name);
+  console.log(`started ${agent} ${id} in ${cwd}; its first turn runs in the background\n` +
+    `  log:      ${log}\n  continue: npx ${PKG} send ${agent} ${id} "..."\n  watch:    ${watch}`);
+  if (agent === "cursor") note(`if Cursor stops to ask whether to trust ${cwd}, the log says so; run \`agent\` there once and answer it`);
+  return 0;
 }
 
 function cmdWhoami() {
@@ -946,6 +1076,8 @@ function parse(argv) {
     else if (a === "--hooks") opts.hooks = true;
     else if (a === "--open") opts.open = true;
     else if (a === "--sandbox") opts.sandbox = argv[++i];
+    else if (a === "--detach") opts.detach = true;
+    else if (a === "--name") opts.name = argv[++i];
     else if (a === "--project") opts.project = argv[++i];
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--log") process.env.AGENTWIRE_HOOK_LOG = argv[++i];
@@ -965,12 +1097,12 @@ else if (cmd === "inbound") process.exit(cmdInbound(args[0], opts));
 else if (cmd === "hook") await cmdHook(args[0], args[1]);
 else if (cmd === "start") {
   const [agent, message] = args;
-  if (!LISTERS[agent] || message === undefined) fail("usage: agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]");
+  if (!LISTERS[agent] || message === undefined) fail("usage: agentwire start AGENT MESSAGE [--cwd DIR] [--name TITLE] [--detach] [--open] [--sandbox MODE]");
   if (opts.sandbox !== undefined) {
     if (agent !== "codex") fail("--sandbox is for codex; the other agents take their permission mode from their own settings");
     if (!SANDBOX_MODES.includes(opts.sandbox)) fail(`--sandbox must be one of ${SANDBOX_MODES.join(", ")}`);
   }
-  process.exit(cmdStart(agent, message, opts));
+  process.exit(await cmdStart(agent, message, opts));
 } else if (cmd === "send") {
   const [agent, id, message] = args;
   if (!LISTERS[agent] || !id || message === undefined) fail("usage: agentwire send AGENT SESSION_ID MESSAGE");

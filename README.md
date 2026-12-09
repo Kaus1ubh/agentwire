@@ -64,6 +64,26 @@ Claude Code (2.1.234 or newer on Windows) and Codex let an outside program start
 idle chat. Cursor and Antigravity have no such entry point, so a message for an idle chat there
 waits for the user's next prompt.
 
+### Long turns: `--detach`
+
+When `send` runs a turn here (a CLI session, or any Codex thread), it waits until the turn ends.
+A Codex turn can take tens of minutes. The agent runs as a child of agentwire, so if a timeout or
+Ctrl+C kills agentwire, the turn can die with it. On Windows a tree kill takes the child down too,
+and the session stops mid-task.
+
+`--detach` starts the turn in the background instead. agentwire prints the session ID and a log
+file under `~/.agentwire/logs/` that collects the agent's output, and then exits. The turn keeps
+running after agentwire is gone. The reply goes to the log and is not printed back to you, so the
+message carries the usual "to reply" line and the receiver can answer with `send`.
+
+```
+agentwire send codex 01a25b7c-... "carry on with the RA mocks" --detach
+```
+
+Use `--detach` whenever you would otherwise wrap `send` or `start` in a timeout. Messages that are
+queued or delivered through a Claude session's inbox return at once anyway, so the flag changes
+nothing for them.
+
 ## Starting a new session
 
 `start` opens a new session with your message as its first prompt and prints the session's ID,
@@ -80,6 +100,14 @@ permission rules.
 Headless Codex starts read-only unless its config sets `sandbox_mode`, so a handoff that has to
 change files can't. Pass `--sandbox workspace-write` (or `read-only`, `danger-full-access`) to
 choose for that one session.
+
+`--detach` works for `start` as it does for `send`. agentwire returns as soon as the new session
+has an ID: Claude gets one up front, Cursor creates the chat first, and for Codex and Antigravity
+agentwire waits up to 30 seconds for the new session to appear. If it doesn't appear in time,
+agentwire prints the log path and the `list` command that will find it.
+
+`--name TITLE` gives the new session a title in `agentwire list`. agentwire keeps the title in
+`~/.agentwire/names.json`, so the agent's own session picker still shows its usual title.
 
 In a new conversation, Antigravity often runs a tool before it answers, and its headless mode
 denies tools it cannot ask about, so `start agy` can come back without a reply. The conversation
@@ -137,8 +165,8 @@ stop the message from arriving.
 
 ```
 agentwire list [--agent claude|codex|agy|cursor] [--cwd DIR] [--limit N]
-agentwire send AGENT SESSION_ID MESSAGE [--wake] [--from AGENT:ID]
-agentwire start AGENT MESSAGE [--cwd DIR] [--open] [--sandbox MODE]
+agentwire send AGENT SESSION_ID MESSAGE [--wake] [--detach] [--from AGENT:ID]
+agentwire start AGENT MESSAGE [--cwd DIR] [--name TITLE] [--detach] [--open] [--sandbox MODE]
 agentwire whoami
 agentwire install [--hooks] [--project DIR] [--dry-run]
 agentwire uninstall [--project DIR] [--dry-run]

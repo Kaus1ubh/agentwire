@@ -29,6 +29,11 @@ npx agentwire-cli send codex <id> "message"
 - **A Claude session that skips permission prompts:** `send` leaves the message for its hook, and
   it arrives with the user's next prompt or the session's next tool call. Never run
   `agentwire inbound` yourself to change that. It is the user's security setting.
+- **`--detach`:** when `send` or `start` would run a turn here, start it in the background and
+  return at once with the session ID and a log path. Use it for any handoff that may run longer
+  than your tool-call timeout, Codex above all. Never wrap `send` or `start` in `timeout`,
+  because killing agentwire can kill the receiver mid-turn. `start --name TITLE` labels the new
+  session in `list`.
 
 Queued messages need the agentwire hooks (`npx agentwire-cli install --hooks`). `send` says so when
 they are missing.
