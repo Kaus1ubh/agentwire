@@ -486,3 +486,18 @@ test("install from a git checkout suggests npm link instead of installing from n
   assert.match(r.stderr, /git checkout; .*npm link/);
   assert.equal(npm.calls(), "");
 });
+
+test("reply lines and hints name `agentwire` once it is a command, and npx until then", () => {
+  const have = path.join(home, "have-agentwire-2");
+  write(path.join(have, process.platform === "win32" ? "agentwire.cmd" : "agentwire"), "");
+  const npxCache = path.join(home, "npm-cache", "_npx", "1a2b", "node_modules", ".bin");
+  write(path.join(npxCache, process.platform === "win32" ? "agentwire.cmd" : "agentwire"), "");
+  const take = (PATH) => {
+    relay(["send", "claude", "c-busy", "hello", "--from", "codex:abc"]);
+    const out = JSON.parse(relay(["hook", "claude", "PostToolUse"], JSON.stringify({ session_id: "c-busy" }), { PATH }).stdout);
+    return out.hookSpecificOutput.additionalContext;
+  };
+  assert.match(take(have), /to reply: agentwire send codex abc/);
+  assert.match(take(npxCache), /to reply: npx agentwire-cli send codex abc/); // npx's own folder doesn't count
+  assert.match(take(""), /to reply: npx agentwire-cli send codex abc/);
+});

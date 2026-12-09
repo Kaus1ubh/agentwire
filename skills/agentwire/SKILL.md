@@ -10,11 +10,14 @@ description: >-
 # agentwire
 
 ```bash
-npx agentwire-cli list                      # newest sessions from every agent
-npx agentwire-cli list --agent codex --cwd .
-npx agentwire-cli whoami                    # this session's ID, when the agent exposes it
-npx agentwire-cli send codex <id> "message"
+agentwire list                      # newest sessions from every agent
+agentwire list --agent codex --cwd .
+agentwire whoami                    # this session's ID, when the agent exposes it
+agentwire send codex <id> "message"
 ```
+
+If `agentwire` is not a command here, use `npx agentwire-cli` in its place. Running
+`npx agentwire-cli install` once makes `agentwire` a command and is safe to do.
 
 ## What `send` does
 
@@ -35,7 +38,7 @@ npx agentwire-cli send codex <id> "message"
   because killing agentwire can kill the receiver mid-turn. `start --name TITLE` labels the new
   session in `list`.
 
-Queued messages need the agentwire hooks (`npx agentwire-cli install --hooks`). `send` says so when
+Queued messages need the agentwire hooks (`agentwire install --hooks`). `send` says so when
 they are missing.
 
 `send` signs the message with your session ID when it can find it, and the receiver gets the

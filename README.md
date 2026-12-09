@@ -9,9 +9,11 @@ Send a message from one coding-agent session to another on the same machine: Cla
 Codex, Antigravity and Cursor, including chats already open in their desktop apps.
 
 ```bash
-npx agentwire-cli list                                  # sessions from every agent, newest first
-npx agentwire-cli send codex 01a16345-... "tests pass on main; the plan is in docs/plan.md"
-npx agentwire-cli start claude "review docs/plan.md and list the risks" --cwd ~/code/app
+npx agentwire-cli install --hooks     # once: the agentwire command, the skill and the hooks
+
+agentwire list                        # sessions from every agent, newest first
+agentwire send codex 01a16345-... "tests pass on main; the plan is in docs/plan.md"
+agentwire start claude "review docs/plan.md and list the risks" --cwd ~/code/app
 ```
 
 <!-- github-only -->
@@ -24,28 +26,31 @@ And to a session of each in its CLI:
 ![The message arriving in Claude Code, Codex, Cursor and Antigravity CLI sessions](https://raw.githubusercontent.com/Kaus1ubh/agentwire/main/docs/receivers-cli.png)
 <!-- /github-only -->
 
-One JavaScript file, no dependencies. Needs Node 22.13 or newer. `npm i -g agentwire-cli`
-installs the command as `agentwire`.
+One JavaScript file, no dependencies. Needs Node 22.13 or newer.
 
 ## Setup
 
+agentwire works across every project on the machine, so it installs as a global command, the
+way rustup or uv do. `npx` is only for the first run:
+
 ```bash
-npx agentwire-cli install            # the agentwire skill, for every agent installed here
+npx agentwire-cli install            # the agentwire command and skill, for every agent installed here
 npx agentwire-cli install --hooks    # also the hooks that deliver to busy sessions and app chats
 ```
 
-`install` also makes `agentwire` a command in any terminal, so you can type `agentwire list`
-instead of `npx agentwire-cli list`. When `agentwire` isn't a command yet, it runs
-`npm install -g agentwire-cli` at the same version. npm puts global commands in a folder that
-Node's installer already added to PATH. If that folder isn't on your PATH, `install` names it.
-Pass `--no-path` to skip this step, and `npm uninstall -g agentwire-cli` removes the command.
+When `agentwire` isn't a command yet, `install` runs `npm install -g agentwire-cli` at its own
+version and says so. npm puts global commands in a folder that Node's installer already added to
+PATH. If that folder isn't on your PATH, `install` names it. From then on, use `agentwire` in any
+terminal. It starts faster than `npx`, which checks the registry on every run. Pass `--no-path`
+to skip this step, and `npm uninstall -g agentwire-cli` removes the command. An agent that runs
+`install` gets the same: the package it is already running, kept instead of a temporary copy.
 
 The skill alone also installs through [skills](https://skills.sh), for any agent it supports:
 `npx skills add Kaus1ubh/agentwire`. The hooks still come from `install --hooks`.
 
 Without hooks, `send` still reaches idle sessions and Codex. `install --hooks` writes into each
 agent's user settings and keeps a backup beside every file it changes. `--project DIR` writes a
-project's settings instead, and `npx agentwire-cli uninstall` removes only what agentwire added.
+project's settings instead, and `agentwire uninstall` removes only what agentwire added.
 
 ## Sending to an existing session
 
@@ -154,7 +159,7 @@ stop the message from arriving.
   that skips permission prompts would hold it for an approval that the desktop app may never show,
   so `send` checks first and leaves the message for the agentwire hook instead (`install --hooks`).
   It arrives as context with the next prompt or tool call and starts no turn of its own.
-- To deliver straight into such a session instead, run `npx agentwire-cli inbound accept --project
+- To deliver straight into such a session instead, run `agentwire inbound accept --project
   <dir>` (or without `--project` for every project), then restart that session. Any local program
   can then start work in a session that skips prompts, so prefer one project. `inbound` with no value
   shows the current setting, and `inbound unset` removes it. agentwire changes this only when you run
